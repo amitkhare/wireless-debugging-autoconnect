@@ -13,7 +13,7 @@ Small macOS menu-bar helper that turns a USB ADB connection into a Wi‑Fi ADB c
 - The primary menu action is **Connect wirelessly from USB**. **Disconnect wireless** removes network ADB connections while leaving USB available.
 - Each device submenu shows its identity and all connected transports, with actions to disconnect or clear its saved endpoint.
 - **Launch at Login** uses macOS's native login-item service.
-- If the supplied `scrcpy` folder is present, it is bundled into the app. Open **Devices → [your device] → Scrcpy → Open device window** to launch **Full phone screen**, **Camera**, or **Isolated app** over USB or Wireless. The same scrcpy window can be captured by OBS on macOS using Window Capture.
+- Choose an external `scrcpy` folder from **Scrcpy → Choose scrcpy folder…**. Open **Devices → [your device] → Scrcpy → Open device window** to launch **Full phone screen**, **Camera**, or **Isolated app** over USB or Wireless. The same scrcpy window can be captured by OBS on macOS using Window Capture. Scrcpy is intentionally not bundled.
 - Scrcpy keeps one process per device/mode/transport feed: Screen and Camera can run simultaneously on the same phone, while launching the same feed again replaces only that feed. **Stop scrcpy for this device** stops all feeds for that phone, and multiple devices can run independent windows.
 - Camera flash/torch is off by default. Use **Devices → [your device] → Scrcpy → Camera flash** to turn it on; active camera feeds restart with the selected setting.
 - **Feed audio** can be set to On or Muted separately for every device/feed/transport. Muting uses scrcpy's `--no-audio` option. Scrcpy does not expose a per-process output-volume control, so volume remains controlled by macOS; adding a true per-feed volume mixer would require a separate audio-routing layer.
@@ -28,7 +28,7 @@ The app uses the Android SDK's `adb` from one of these locations:
 - `/opt/homebrew/bin/adb`
 - `/usr/local/bin/adb`
 
-The app first uses a selected ADB binary, if configured, then checks the normal system locations and finally the bundled `scrcpy/adb` fallback.
+The app first uses a selected ADB binary, if configured, then searches the normal system locations and the current `PATH`. ADB is intentionally not bundled.
 
 ## Build
 

@@ -949,18 +949,10 @@ private final class ADBController: @unchecked Sendable {
     }
 
     private func scrcpyFolder() -> String? {
-        if let scrcpyFolderOverride {
-            return FileManager.default.fileExists(atPath: scrcpyFolderOverride) ? scrcpyFolderOverride : nil
-        }
-
-        if let bundledFolder = Bundle.main.resourceURL?.appendingPathComponent("scrcpy").path,
-           FileManager.default.fileExists(atPath: bundledFolder) {
-            return bundledFolder
-        }
-
-        let sourceFolder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("scrcpy").path
-        return FileManager.default.fileExists(atPath: sourceFolder) ? sourceFolder : nil
+        guard let scrcpyFolderOverride,
+              FileManager.default.fileExists(atPath: scrcpyFolderOverride)
+        else { return nil }
+        return scrcpyFolderOverride
     }
 
     private func scrcpyExecutable() -> String? {
@@ -1033,10 +1025,6 @@ private final class ADBController: @unchecked Sendable {
 
         if let path = ProcessInfo.processInfo.environment["PATH"] {
             candidates += path.split(separator: ":").map { "\($0)/adb" }
-        }
-
-        if let bundledADB = Bundle.main.resourceURL?.appendingPathComponent("scrcpy/adb").path {
-            candidates.append(bundledADB)
         }
 
         if let androidHome = ProcessInfo.processInfo.environment["ANDROID_HOME"] {
