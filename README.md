@@ -1,0 +1,51 @@
+# ADB Bridge
+
+Small macOS menu-bar helper that turns a USB ADB connection into a Wi‑Fi ADB connection.
+
+## Behavior
+
+- Connect the phone by USB once, then choose **Connect wirelessly from USB**. ADB Bridge uses the already-authorized USB session to run `adb tcpip 5555`, finds the phone's Wi‑Fi IP, retries the connection, and remembers the endpoint. No pairing PIN is needed.
+- Automatic polling uses the same USB bootstrap while **Auto-connect** is enabled.
+- Secure Android Wireless debugging is a separate, newer mode. It can be paired manually from **Pair secure wireless manually…** using `adb pair`; the app then discovers `_adb-tls-connect` services through mDNS.
+- USB, legacy TCP, and secure Wireless debugging transports are grouped into one device when Android exposes the same Wi‑Fi MAC or serial.
+- Remove the USB cable after the menu shows `Connected`.
+- The app retries automatically while **Auto-connect** is enabled.
+- The primary menu action is **Connect wirelessly from USB**. **Disconnect wireless** removes network ADB connections while leaving USB available.
+- Each device submenu shows its identity and all connected transports, with actions to disconnect or clear its saved endpoint.
+- **Launch at Login** uses macOS's native login-item service.
+- If the supplied `scrcpy` folder is present, it is bundled into the app. The **Scrcpy** menu provides **Mirror phone over USB** and **Mirror phone over wireless** when both scrcpy and ADB are available.
+- **Settings → Choose ADB binary…** overrides the detected system ADB. **Scrcpy → Choose scrcpy folder…** selects another scrcpy folder. Both choices and **Scrcpy command parameters** are saved for future launches.
+
+The app uses the Android SDK's `adb` from one of these locations:
+
+- `~/Library/Android/sdk/platform-tools/adb`
+- `/opt/homebrew/bin/adb`
+- `/usr/local/bin/adb`
+
+The app first uses a selected ADB binary, if configured, then checks the normal system locations and finally the bundled `scrcpy/adb` fallback.
+
+## Build
+
+```bash
+./scripts/build-app.sh
+open "dist/ADB Bridge.app"
+```
+
+The app is ad-hoc signed for local use. A Developer ID signature is needed for a polished public distribution outside the App Store.
+
+## Limitations
+
+The phone must be on the same trusted Wi‑Fi network as the Mac. Android typically resets `adb tcpip` after a reboot, so a USB bootstrap may be needed again after the phone restarts.
+
+## Reset connections completely
+
+ADB Bridge uses the USB-bootstrap method (`adb tcpip 5555`), not Android's pairing-code workflow. To return the phone to USB-only ADB:
+
+```bash
+adb devices
+adb -s <usb-serial> usb
+adb disconnect
+adb kill-server
+```
+
+To forget secure Wireless debugging pairings as well, open **Developer options → Wireless debugging → Paired devices**, select the Mac, and choose **Forget**. **Revoke USB debugging authorizations** removes all trusted computer keys and will require a new confirmation the next time USB debugging is used.
