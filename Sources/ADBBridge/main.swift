@@ -21,6 +21,72 @@ private enum TransportKind: String, Hashable {
     }
 }
 
+private enum ScrcpyMode: String, CaseIterable {
+    case screen
+    case camera
+    case app
+
+    var title: String {
+        switch self {
+        case .screen: return "Full phone screen"
+        case .camera: return "Camera"
+        case .app: return "Isolated app"
+        }
+    }
+}
+
+private struct ScrcpyLaunchRequest {
+    let identity: String
+    let mode: ScrcpyMode
+    let wireless: Bool
+}
+
+private enum ScrcpyCameraSource {
+    static let automatic = ""
+    static let front = "front"
+    static let back = "back"
+    static let external = "external"
+}
+
+private struct ScrcpyCameraSourceRequest {
+    let identity: String
+    let source: String
+}
+
+private struct ScrcpyCameraTorchRequest {
+    let identity: String
+    let enabled: Bool
+}
+
+private struct ScrcpyAudioRequest {
+    let identity: String
+    let mode: ScrcpyMode
+    let wireless: Bool
+    let muted: Bool
+}
+
+private struct ScrcpyRotationRequest {
+    let identity: String
+    let mode: ScrcpyMode
+    let wireless: Bool
+    let rotation: String
+}
+
+private struct ScrcpyFeedStatus {
+    let deviceLabel: String
+    let mode: ScrcpyMode
+    let wireless: Bool
+    let running: Bool
+}
+
+private struct ScrcpySession {
+    let process: Process
+    let identity: String
+    let deviceLabel: String
+    let mode: ScrcpyMode
+    let wireless: Bool
+}
+
 private struct TransportSnapshot: Hashable {
     let kind: TransportKind
     let endpoint: String
@@ -76,7 +142,13 @@ private final class ADBController: @unchecked Sendable {
     private(set) var adbOverridePath: String?
     private(set) var scrcpyFolderOverride: String?
     private(set) var scrcpyParameters: String
+    private(set) var scrcpyAppPackage: String
+    private var scrcpyCameraSources: [String: String]
+    private var scrcpyCameraTorch: [String: Bool]
+    private var scrcpyAudioMute: [String: Bool]
+    private var scrcpyRotations: [String: String]
     private var rememberedEndpoints: [String: String]
+    private var scrcpyProcesses: [String: ScrcpySession] = [:]
 
     private enum Keys {
         static let autoConnect = "autoConnectEnabled"
@@ -85,6 +157,11 @@ private final class ADBController: @unchecked Sendable {
         static let adbOverridePath = "adbOverridePath"
         static let scrcpyFolderOverride = "scrcpyFolderOverride"
         static let scrcpyParameters = "scrcpyParameters"
+        static let scrcpyAppPackage = "scrcpyAppPackage"
+        static let scrcpyCameraSources = "scrcpyCameraSources"
+        static let scrcpyCameraTorch = "scrcpyCameraTorch"
+        static let scrcpyAudioMute = "scrcpyAudioMute"
+        static let scrcpyRotations = "scrcpyRotations"
         static let rememberedEndpoints = "rememberedEndpoints"
     }
 
@@ -95,6 +172,11 @@ private final class ADBController: @unchecked Sendable {
         adbOverridePath = defaults.string(forKey: Keys.adbOverridePath)
         scrcpyFolderOverride = defaults.string(forKey: Keys.scrcpyFolderOverride)
         scrcpyParameters = defaults.string(forKey: Keys.scrcpyParameters) ?? ""
+        scrcpyAppPackage = defaults.string(forKey: Keys.scrcpyAppPackage) ?? ""
+        scrcpyCameraSources = defaults.dictionary(forKey: Keys.scrcpyCameraSources) as? [String: String] ?? [:]
+        scrcpyCameraTorch = defaults.dictionary(forKey: Keys.scrcpyCameraTorch) as? [String: Bool] ?? [:]
+        scrcpyAudioMute = defaults.dictionary(forKey: Keys.scrcpyAudioMute) as? [String: Bool] ?? [:]
+        scrcpyRotations = defaults.dictionary(forKey: Keys.scrcpyRotations) as? [String: String] ?? [:]
         rememberedEndpoints = defaults.dictionary(forKey: Keys.rememberedEndpoints) as? [String: String] ?? [:]
     }
 
@@ -113,7 +195,9 @@ private final class ADBController: @unchecked Sendable {
         if enabled {
             connect()
         } else {
-            publish([], "Auto-connect disabled", connected: false)
+            workQueue.async { [weak self] in
+                self?.publishCurrentDevices("Auto-connect disabled")
+            }
         }
     }
 
@@ -146,12 +230,148 @@ private final class ADBController: @unchecked Sendable {
         } else {
             defaults.removeObject(forKey: Keys.scrcpyFolderOverride)
         }
-        publish([], scrcpyStatus(), connected: false)
+        workQueue.async { [weak self] in
+            self?.publishCurrentDevices("Scrcpy folder updated")
+        }
     }
 
     func setScrcpyParameters(_ parameters: String) {
         scrcpyParameters = parameters
         defaults.set(parameters, forKey: Keys.scrcpyParameters)
+    }
+
+    func setScrcpyAppPackage(_ package: String) {
+        scrcpyAppPackage = package
+        defaults.set(package, forKey: Keys.scrcpyAppPackage)
+    }
+
+    func clearScrcpyAppPackage() {
+        setScrcpyAppPackage("")
+    }
+
+    func scrcpyCameraSource(for identity: String) -> String {
+        scrcpyCameraSources[identity] ?? ScrcpyCameraSource.automatic
+    }
+
+    func setScrcpyCameraSource(_ source: String, for identity: String) {
+        if source == ScrcpyCameraSource.automatic {
+            scrcpyCameraSources.removeValue(forKey: identity)
+        } else {
+            scrcpyCameraSources[identity] = source
+        }
+        defaults.set(scrcpyCameraSources, forKey: Keys.scrcpyCameraSources)
+    }
+
+    func scrcpyCameraTorchEnabled(for identity: String) -> Bool {
+        scrcpyCameraTorch[identity] ?? false
+    }
+
+    func setScrcpyCameraTorchEnabled(_ enabled: Bool, for identity: String) {
+        scrcpyCameraTorch[identity] = enabled
+        defaults.set(scrcpyCameraTorch, forKey: Keys.scrcpyCameraTorch)
+
+        // Restart only active camera feeds for this device. Screen and app
+        // feeds do not use the camera torch and are left untouched.
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let sessions = self.scrcpyProcesses.values.filter {
+                $0.identity == identity && $0.mode == .camera
+            }
+            for session in sessions {
+                let key = self.scrcpyFeedKey(identity: identity, mode: .camera, wireless: session.wireless)
+                self.scrcpyProcesses.removeValue(forKey: key)
+                if session.process.isRunning {
+                    session.process.terminate()
+                }
+                self.launchScrcpy(mode: .camera, wireless: session.wireless, identity: identity)
+            }
+        }
+    }
+
+    func scrcpyAudioIsMuted(for identity: String, mode: ScrcpyMode, wireless: Bool) -> Bool {
+        scrcpyAudioMute[scrcpyFeedKey(identity: identity, mode: mode, wireless: wireless)] ?? false
+    }
+
+    func setScrcpyAudioMuted(_ muted: Bool, identity: String, mode: ScrcpyMode, wireless: Bool) {
+        let key = scrcpyFeedKey(identity: identity, mode: mode, wireless: wireless)
+        scrcpyAudioMute[key] = muted
+        defaults.set(scrcpyAudioMute, forKey: Keys.scrcpyAudioMute)
+
+        // --no-audio is a launch-time scrcpy option, so restart only the feed
+        // whose mute state changed.
+        workQueue.async { [weak self] in
+            guard let self, let session = self.scrcpyProcesses.removeValue(forKey: key) else { return }
+            if session.process.isRunning {
+                session.process.terminate()
+            }
+            self.launchScrcpy(mode: mode, wireless: wireless, identity: identity)
+        }
+    }
+
+    func scrcpyRotation(for identity: String, mode: ScrcpyMode, wireless: Bool) -> String {
+        scrcpyRotations[scrcpyFeedKey(identity: identity, mode: mode, wireless: wireless)] ?? "0"
+    }
+
+    func setScrcpyRotation(_ rotation: String, identity: String, mode: ScrcpyMode, wireless: Bool) {
+        let allowedRotations = ["0", "90", "180", "270"]
+        guard allowedRotations.contains(rotation) else { return }
+
+        let key = scrcpyFeedKey(identity: identity, mode: mode, wireless: wireless)
+        scrcpyRotations[key] = rotation
+        defaults.set(scrcpyRotations, forKey: Keys.scrcpyRotations)
+
+        // If this feed is already running, restart only that feed so the new
+        // capture orientation takes effect without disturbing other feeds.
+        workQueue.async { [weak self] in
+            guard let self, self.scrcpyProcesses[key] != nil else { return }
+            if let session = self.scrcpyProcesses.removeValue(forKey: key), session.process.isRunning {
+                session.process.terminate()
+            }
+            self.launchScrcpy(mode: mode, wireless: wireless, identity: identity)
+        }
+    }
+
+    func listScrcpyCameras(
+        identity targetIdentity: String,
+        completion: @escaping @Sendable @MainActor (String) -> Void
+    ) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            guard let adb = self.adbPath(), let scrcpy = self.scrcpyExecutable() else {
+                Task { @MainActor in completion("ADB or scrcpy was not found.") }
+                return
+            }
+            guard let device = self.devices().first(where: {
+                $0.state == "device" && self.identity(for: $0.serial).key == targetIdentity
+            }) else {
+                Task { @MainActor in completion("This device is no longer connected.") }
+                return
+            }
+
+            let process = Process()
+            let outputPipe = Pipe()
+            let errorPipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: scrcpy)
+            process.arguments = ["--list-cameras", "--serial", device.serial]
+            process.currentDirectoryURL = self.scrcpyFolder().map { URL(fileURLWithPath: $0, isDirectory: true) }
+            process.standardOutput = outputPipe
+            process.standardError = errorPipe
+            var environment = ProcessInfo.processInfo.environment
+            environment["ADB"] = adb
+            process.environment = environment
+
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
+                let error = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                let text = String(data: output + error, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? "No camera information returned."
+                Task { @MainActor in completion(text.isEmpty ? "No camera information returned." : text) }
+            } catch {
+                Task { @MainActor in completion("Could not list cameras • \(error.localizedDescription)") }
+            }
+        }
     }
 
     func adbStatus() -> String {
@@ -172,44 +392,156 @@ private final class ADBController: @unchecked Sendable {
         adbPath() != nil && scrcpyExecutable() != nil
     }
 
-    func launchScrcpy(wireless: Bool) {
+    func scrcpyFeedStatuses() -> [ScrcpyFeedStatus] {
+        workQueue.sync {
+            scrcpyProcesses.values.map {
+                ScrcpyFeedStatus(
+                    deviceLabel: $0.deviceLabel,
+                    mode: $0.mode,
+                    wireless: $0.wireless,
+                    running: $0.process.isRunning
+                )
+            }.sorted {
+                if $0.deviceLabel == $1.deviceLabel {
+                    if $0.mode.title == $1.mode.title {
+                        return !$0.wireless && $1.wireless
+                    }
+                    return $0.mode.title < $1.mode.title
+                }
+                return $0.deviceLabel < $1.deviceLabel
+            }
+        }
+    }
+
+    func launchScrcpy(mode: ScrcpyMode, wireless: Bool, identity targetIdentity: String) {
         workQueue.async { [weak self] in
             guard let self else { return }
             guard let adb = self.adbPath() else {
-                self.publish([], "Cannot start scrcpy • ADB not found", connected: false)
+                self.publishCurrentStatus("Cannot start scrcpy • ADB not found")
                 return
             }
             guard let scrcpy = self.scrcpyExecutable(), let folder = self.scrcpyFolder() else {
-                self.publish([], "Cannot start scrcpy • choose a valid scrcpy folder", connected: false)
+                self.publishCurrentStatus("Cannot start scrcpy • choose a valid scrcpy folder")
                 return
             }
 
             let availableDevices = self.devices().filter { $0.state == "device" }
-            let device = if wireless {
-                availableDevices.first(where: { self.isNetworkSerial($0.serial) })
-            } else {
-                availableDevices.first(where: { self.isUSBDevice($0) })
+            let device = availableDevices.first { device in
+                let matchesTransport = wireless ? self.isNetworkSerial(device.serial) : self.isUSBDevice(device)
+                return matchesTransport && self.identity(for: device.serial).key == targetIdentity
             }
             guard let device else {
                 let connection = wireless ? "wireless" : "USB"
-                self.publish([], "Cannot start scrcpy • no \(connection) device connected", connected: false)
+                self.publishCurrentStatus("Cannot start scrcpy • no \(connection) transport connected for this device")
                 return
+            }
+
+            if mode == .app && self.scrcpyAppPackage.isEmpty {
+                self.publishCurrentStatus("Set an app package before using Isolated app")
+                return
+            }
+
+            let deviceInfo = self.identity(for: device.serial)
+            let deviceLabel = deviceInfo.model.isEmpty
+                ? deviceInfo.serial
+                : "\(deviceInfo.model) • \(deviceInfo.serial)"
+            let sessionKey = self.scrcpyFeedKey(identity: targetIdentity, mode: mode, wireless: wireless)
+
+            if let previous = self.scrcpyProcesses.removeValue(forKey: sessionKey), previous.process.isRunning {
+                previous.process.terminate()
+                Thread.sleep(forTimeInterval: 0.2)
             }
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: scrcpy)
             process.currentDirectoryURL = URL(fileURLWithPath: folder, isDirectory: true)
-            process.arguments = self.parseArguments(self.scrcpyParameters) + ["--serial", device.serial]
+            var arguments = self.parseArguments(self.scrcpyParameters)
+            switch mode {
+            case .screen:
+                break
+            case .camera:
+                arguments += ["--video-source=camera"]
+                if self.scrcpyCameraTorchEnabled(for: targetIdentity) {
+                    arguments += ["--camera-torch"]
+                }
+                let cameraSource = self.scrcpyCameraSource(for: targetIdentity)
+                if !cameraSource.isEmpty {
+                    if [ScrcpyCameraSource.front, ScrcpyCameraSource.back, ScrcpyCameraSource.external].contains(cameraSource) {
+                        arguments += ["--camera-facing=\(cameraSource)"]
+                    } else if cameraSource.hasPrefix("id:") {
+                        let cameraID = String(cameraSource.dropFirst(3))
+                        if !cameraID.isEmpty {
+                            arguments += ["--camera-id=\(cameraID)"]
+                        }
+                    }
+                }
+            case .app:
+                arguments += ["--new-display", "--start-app=+\(self.scrcpyAppPackage)"]
+            }
+            let rotation = self.scrcpyRotation(for: targetIdentity, mode: mode, wireless: wireless)
+            if rotation != "0" {
+                arguments += ["--capture-orientation=\(rotation)"]
+            }
+            if self.scrcpyAudioIsMuted(for: targetIdentity, mode: mode, wireless: wireless) {
+                arguments += ["--no-audio"]
+            }
+            arguments += [
+                "--window-title=ADB Bridge • \(mode.title) • \(wireless ? "Wireless" : "USB") • \(deviceInfo.serial)",
+                "--serial",
+                device.serial
+            ]
+            process.arguments = arguments
             var environment = ProcessInfo.processInfo.environment
             environment["ADB"] = adb
             process.environment = environment
 
             do {
+                process.terminationHandler = { [weak self] terminatedProcess in
+                    guard let self else { return }
+                    self.workQueue.async {
+                        guard let current = self.scrcpyProcesses[sessionKey], current.process === terminatedProcess else { return }
+                        self.scrcpyProcesses.removeValue(forKey: sessionKey)
+                        self.publishCurrentStatus("Scrcpy window closed")
+                    }
+                }
                 try process.run()
-                self.publish([], "Scrcpy started • \(wireless ? "wireless" : "USB")", connected: true)
+                self.scrcpyProcesses[sessionKey] = ScrcpySession(
+                    process: process,
+                    identity: targetIdentity,
+                    deviceLabel: deviceLabel,
+                    mode: mode,
+                    wireless: wireless
+                )
+                self.publishCurrentStatus("Scrcpy \(mode.title.lowercased()) started • \(wireless ? "wireless" : "USB")")
             } catch {
-                self.publish([], "Could not start scrcpy • \(error.localizedDescription)", connected: false)
+                self.publishCurrentStatus("Could not start scrcpy • \(error.localizedDescription)")
             }
+        }
+    }
+
+    func stopScrcpy(identity targetIdentity: String) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let sessionKeys = self.scrcpyProcesses.compactMap { key, session in
+                session.identity == targetIdentity ? key : nil
+            }
+            for key in sessionKeys {
+                if let session = self.scrcpyProcesses.removeValue(forKey: key), session.process.isRunning {
+                    session.process.terminate()
+                }
+            }
+            self.publishCurrentStatus("Scrcpy stopped")
+        }
+    }
+
+    func stopAllScrcpy() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            for session in self.scrcpyProcesses.values where session.process.isRunning {
+                session.process.terminate()
+            }
+            self.scrcpyProcesses.removeAll()
+            self.publishCurrentStatus("Scrcpy stopped")
         }
     }
 
@@ -236,8 +568,7 @@ private final class ADBController: @unchecked Sendable {
         workQueue.async { [weak self] in
             guard let self else { return }
             _ = self.runADB(["disconnect"])
-            self.publish([], "Network connections disconnected", connected: false)
-            self.refresh()
+            self.publishCurrentDevices("Network connections disconnected")
         }
     }
 
@@ -271,8 +602,7 @@ private final class ADBController: @unchecked Sendable {
             for device in devices where self.identity(for: device.serial).key == target && self.isNetworkSerial(device.serial) {
                 _ = self.runADB(["disconnect", device.serial])
             }
-            self.publish([], "Device disconnected", connected: false)
-            self.refresh()
+            self.publishCurrentDevices("Device disconnected")
         }
     }
 
@@ -284,15 +614,26 @@ private final class ADBController: @unchecked Sendable {
                 _ = self.runADB(["disconnect", device.serial])
             }
             self.rememberedEndpoints.removeValue(forKey: target)
+            self.scrcpyCameraSources.removeValue(forKey: target)
+            self.scrcpyCameraTorch.removeValue(forKey: target)
+            self.scrcpyRotations = self.scrcpyRotations.filter { !$0.key.hasPrefix("\(target)|") }
+            self.scrcpyAudioMute = self.scrcpyAudioMute.filter { !$0.key.hasPrefix("\(target)|") }
             self.saveRememberedEndpoints()
-            self.publish([], "Device removed from saved connections", connected: false)
-            self.refresh()
+            self.defaults.set(self.scrcpyCameraSources, forKey: Keys.scrcpyCameraSources)
+            self.defaults.set(self.scrcpyCameraTorch, forKey: Keys.scrcpyCameraTorch)
+            self.defaults.set(self.scrcpyRotations, forKey: Keys.scrcpyRotations)
+            self.defaults.set(self.scrcpyAudioMute, forKey: Keys.scrcpyAudioMute)
+            self.publishCurrentDevices("Device removed from saved connections")
         }
+    }
+
+    private func scrcpyFeedKey(identity: String, mode: ScrcpyMode, wireless: Bool) -> String {
+        "\(identity)|\(mode.rawValue)|\(wireless ? "wireless" : "usb")"
     }
 
     private func poll() {
         guard autoConnectEnabled else {
-            publish([], "Auto-connect disabled", connected: false)
+            publishCurrentDevices("Auto-connect disabled")
             return
         }
         runConnection(forceReconnect: false)
@@ -339,14 +680,11 @@ private final class ADBController: @unchecked Sendable {
             }
 
             devices = self.devices()
-            var snapshots = self.snapshots(from: devices, services: services)
-
-            if snapshots.isEmpty, let endpoint = self.rememberedEndpoints.values.first, self.legacyEnabled {
-                if self.connectEndpoint(endpoint, restartOnFailure: true) {
-                    devices = self.devices()
-                    snapshots = self.snapshots(from: devices, services: services)
-                }
+            if self.legacyEnabled {
+                self.reconnectRememberedEndpoints(knownDevices: devices)
+                devices = self.devices()
             }
+            let snapshots = self.snapshots(from: devices, services: services)
 
             let hasConnection = snapshots.contains(where: \.isConnected)
             if !snapshots.isEmpty {
@@ -468,6 +806,17 @@ private final class ADBController: @unchecked Sendable {
         let connected = snapshots.filter(\.isConnected).count
         let deviceWord = snapshots.count == 1 ? "device" : "devices"
         return "\(connected)/\(snapshots.count) \(deviceWord) connected"
+    }
+
+    private func reconnectRememberedEndpoints(knownDevices: [ADBDevice]) {
+        let connectedEndpoints = Set(
+            knownDevices
+                .filter { $0.state == "device" && isNetworkSerial($0.serial) }
+                .map(\.serial)
+        )
+        for endpoint in rememberedEndpoints.values where !connectedEndpoints.contains(endpoint) {
+            _ = connectEndpoint(endpoint, restartOnFailure: false)
+        }
     }
 
     private func isUSBDevice(_ device: ADBDevice) -> Bool {
@@ -731,20 +1080,38 @@ private final class ADBController: @unchecked Sendable {
             self?.onStateChange?(snapshots, status, connected)
         }
     }
+
+    private func publishCurrentStatus(_ status: String) {
+        let currentDevices = devices()
+        let currentServices = mdnsServices()
+        let currentSnapshots = snapshots(from: currentDevices, services: currentServices)
+        publish(currentSnapshots, status, connected: currentSnapshots.contains(where: \.isConnected))
+    }
+
+    private func publishCurrentDevices(_ status: String) {
+        let currentDevices = devices()
+        let currentServices = mdnsServices()
+        let currentSnapshots = snapshots(from: currentDevices, services: currentServices)
+        publish(currentSnapshots, status, connected: currentSnapshots.contains(where: \.isConnected))
+    }
 }
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let controller = ADBController()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var latestSnapshots: [DeviceSnapshot] = []
+    private var statusMenuIsOpen = false
     private let statusMenuItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let devicesMenuItem = NSMenuItem(title: "Devices", action: nil, keyEquivalent: "")
     private let connectWirelessItem = NSMenuItem(title: "Connect wirelessly from USB", action: nil, keyEquivalent: "c")
     private let disconnectItem = NSMenuItem(title: "Disconnect wireless", action: nil, keyEquivalent: "d")
     private let scrcpyMenuItem = NSMenuItem(title: "Scrcpy", action: nil, keyEquivalent: "")
     private let scrcpyStatusItem = NSMenuItem(title: "Checking scrcpy…", action: nil, keyEquivalent: "")
-    private let scrcpyUSBItem = NSMenuItem(title: "Mirror phone over USB", action: nil, keyEquivalent: "")
-    private let scrcpyWirelessItem = NSMenuItem(title: "Mirror phone over wireless", action: nil, keyEquivalent: "")
+    private let scrcpyFeedsItem = NSMenuItem(title: "Active scrcpy feeds", action: nil, keyEquivalent: "")
+    private let scrcpyAppPackageItem = NSMenuItem(title: "Set isolated app package…", action: nil, keyEquivalent: "")
+    private let clearScrcpyAppPackageItem = NSMenuItem(title: "Clear isolated app package", action: nil, keyEquivalent: "")
+    private let scrcpyStopAllItem = NSMenuItem(title: "Stop all scrcpy windows", action: nil, keyEquivalent: "")
     private let scrcpyFolderItem = NSMenuItem(title: "Choose scrcpy folder…", action: nil, keyEquivalent: "")
     private let scrcpyParametersItem = NSMenuItem(title: "Set scrcpy command parameters…", action: nil, keyEquivalent: "")
     private let autoConnectItem = NSMenuItem(title: "Auto-connect", action: nil, keyEquivalent: "")
@@ -767,6 +1134,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func configureMenu() {
         let menu = NSMenu()
+        menu.delegate = self
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
@@ -790,15 +1158,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let scrcpyMenu = NSMenu()
         scrcpyStatusItem.isEnabled = false
         scrcpyMenu.addItem(scrcpyStatusItem)
+        scrcpyFeedsItem.isEnabled = true
+        scrcpyMenu.addItem(scrcpyFeedsItem)
         scrcpyMenu.addItem(.separator())
 
-        scrcpyUSBItem.target = self
-        scrcpyUSBItem.action = #selector(launchScrcpyUSB)
-        scrcpyMenu.addItem(scrcpyUSBItem)
+        scrcpyAppPackageItem.target = self
+        scrcpyAppPackageItem.action = #selector(setScrcpyAppPackage)
+        scrcpyMenu.addItem(scrcpyAppPackageItem)
 
-        scrcpyWirelessItem.target = self
-        scrcpyWirelessItem.action = #selector(launchScrcpyWireless)
-        scrcpyMenu.addItem(scrcpyWirelessItem)
+        clearScrcpyAppPackageItem.target = self
+        clearScrcpyAppPackageItem.action = #selector(clearScrcpyAppPackage)
+        scrcpyMenu.addItem(clearScrcpyAppPackageItem)
+
+        scrcpyStopAllItem.target = self
+        scrcpyStopAllItem.action = #selector(stopAllScrcpy)
+        scrcpyMenu.addItem(scrcpyStopAllItem)
         scrcpyMenu.addItem(.separator())
 
         scrcpyFolderItem.target = self
@@ -856,12 +1230,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateMenu(snapshots: [DeviceSnapshot], status: String, connected: Bool) {
+        latestSnapshots = snapshots
         statusMenuItem.title = status
-        rebuildDevicesMenu(snapshots)
+        if !statusMenuIsOpen {
+            rebuildDevicesMenu(snapshots)
+        }
 
         updateStatusIcon(snapshots: snapshots, status: status, connected: connected)
         statusItem.button?.toolTip = "ADB Bridge: \(status)"
+        updateToolMenu(rebuildFeeds: !statusMenuIsOpen)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem.menu else { return }
+        statusMenuIsOpen = true
+        rebuildDevicesMenu(latestSnapshots)
         updateToolMenu()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusItem.menu else { return }
+        statusMenuIsOpen = false
     }
 
     private func updateStatusIcon(snapshots: [DeviceSnapshot], status: String, connected: Bool) {
@@ -903,16 +1292,46 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.contentTintColor = color
     }
 
-    private func updateToolMenu() {
-        let available = controller.scrcpyIsAvailable()
+    private func updateToolMenu(rebuildFeeds: Bool = true) {
         scrcpyStatusItem.title = controller.scrcpyStatus()
-        scrcpyUSBItem.isHidden = !available
-        scrcpyWirelessItem.isHidden = !available
+        scrcpyAppPackageItem.title = controller.scrcpyAppPackage.isEmpty
+            ? "Set isolated app package…"
+            : "Isolated app: \(controller.scrcpyAppPackage)"
+        clearScrcpyAppPackageItem.isEnabled = !controller.scrcpyAppPackage.isEmpty
         scrcpyParametersItem.title = controller.scrcpyParameters.isEmpty
             ? "Set scrcpy command parameters…"
             : "Edit scrcpy command parameters…"
         adbBinaryItem.title = "ADB binary… (\(shortPath(controller.adbStatus())))"
         defaultADBItem.isEnabled = controller.adbOverridePath != nil
+        if rebuildFeeds {
+            rebuildScrcpyFeedsMenu()
+        }
+    }
+
+    private func rebuildScrcpyFeedsMenu() {
+        let feeds = controller.scrcpyFeedStatuses()
+        let submenu = NSMenu()
+        if feeds.isEmpty {
+            let item = NSMenuItem(title: "No active scrcpy feeds", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            submenu.addItem(item)
+            scrcpyFeedsItem.title = "Active scrcpy feeds (none)"
+        } else {
+            for feed in feeds {
+                let transport = feed.wireless ? "Wireless" : "USB"
+                let state = feed.running ? "Running" : "Stopped"
+                let item = NSMenuItem(
+                    title: "\(feed.deviceLabel) — \(feed.mode.title) • \(transport) • \(state)",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.isEnabled = false
+                submenu.addItem(item)
+            }
+            let runningCount = feeds.filter(\.running).count
+            scrcpyFeedsItem.title = "Active scrcpy feeds (\(runningCount))"
+        }
+        scrcpyFeedsItem.submenu = submenu
     }
 
     private func shortPath(_ path: String) -> String {
@@ -925,6 +1344,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildDevicesMenu(_ devices: [DeviceSnapshot]) {
+        devicesMenuItem.title = devices.isEmpty ? "Devices" : "Devices (\(devices.count))"
         let submenu = NSMenu()
         if devices.isEmpty {
             let empty = NSMenuItem(title: "Connect a phone by USB to begin", action: nil, keyEquivalent: "")
@@ -932,7 +1352,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             submenu.addItem(empty)
         } else {
             for device in devices {
-                let item = NSMenuItem(title: "\(device.displayName) — \(connectionSummary(device))", action: nil, keyEquivalent: "")
+                let item = NSMenuItem(title: deviceMenuTitle(device), action: nil, keyEquivalent: "")
                 item.submenu = deviceSubmenu(device)
                 submenu.addItem(item)
             }
@@ -955,10 +1375,244 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
 
+        let streamItem = NSMenuItem(title: "Scrcpy", action: nil, keyEquivalent: "")
+        streamItem.submenu = scrcpySubmenu(for: device)
+        menu.addItem(streamItem)
         menu.addItem(.separator())
         menu.addItem(actionItem("Disconnect network connection", selector: #selector(disconnectDevice(_:)), identity: device.identity))
         menu.addItem(actionItem("Remove saved device", selector: #selector(removeDevice(_:)), identity: device.identity))
         return menu
+    }
+
+    private func scrcpySubmenu(for device: DeviceSnapshot) -> NSMenu {
+        let streamMenu = NSMenu()
+        let hasUSB = device.transports.contains { $0.kind == .usb }
+        let hasWireless = device.transports.contains { $0.kind == .legacy || $0.kind == .secure }
+
+        let windowItem = NSMenuItem(title: "Open device window", action: nil, keyEquivalent: "")
+        let windowMenu = NSMenu()
+        addScrcpyWindowActions(
+            to: windowMenu,
+            device: device,
+            hasUSB: hasUSB,
+            hasWireless: hasWireless
+        )
+        windowItem.submenu = windowMenu
+        streamMenu.addItem(windowItem)
+
+        let cameraSourceItem = NSMenuItem(
+            title: "Camera source: \(cameraSourceTitle(controller.scrcpyCameraSource(for: device.identity)))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        cameraSourceItem.submenu = cameraSourceMenu(for: device)
+        streamMenu.addItem(cameraSourceItem)
+
+        let flashItem = NSMenuItem(
+            title: "Camera flash: \(controller.scrcpyCameraTorchEnabled(for: device.identity) ? "On" : "Off")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        flashItem.submenu = cameraFlashMenu(for: device)
+        streamMenu.addItem(flashItem)
+
+        let rotationItem = NSMenuItem(title: "Feed rotation", action: nil, keyEquivalent: "")
+        rotationItem.submenu = rotationMenu(for: device, hasUSB: hasUSB, hasWireless: hasWireless)
+        streamMenu.addItem(rotationItem)
+
+        let audioItem = NSMenuItem(title: "Feed audio", action: nil, keyEquivalent: "")
+        audioItem.submenu = audioMenu(for: device, hasUSB: hasUSB, hasWireless: hasWireless)
+        streamMenu.addItem(audioItem)
+
+        let listItem = actionItem(
+            "List cameras on this device…",
+            selector: #selector(listCameras(_:)),
+            identity: device.identity
+        )
+        listItem.isEnabled = controller.scrcpyIsAvailable()
+        streamMenu.addItem(listItem)
+
+        streamMenu.addItem(.separator())
+        let obsWindowItem = NSMenuItem(title: "OBS: capture the scrcpy window on macOS", action: nil, keyEquivalent: "")
+        obsWindowItem.isEnabled = false
+        streamMenu.addItem(obsWindowItem)
+
+        let obsNoWindowItem = NSMenuItem(title: "OBS feed without window — Linux/V4L2 only", action: nil, keyEquivalent: "")
+        obsNoWindowItem.isEnabled = false
+        streamMenu.addItem(obsNoWindowItem)
+
+        streamMenu.addItem(.separator())
+        streamMenu.addItem(actionItem("Stop scrcpy for this device", selector: #selector(stopScrcpy(_:)), identity: device.identity))
+        return streamMenu
+    }
+
+    private func cameraFlashMenu(for device: DeviceSnapshot) -> NSMenu {
+        let menu = NSMenu()
+        let enabled = controller.scrcpyCameraTorchEnabled(for: device.identity)
+        for value in [false, true] {
+            let item = NSMenuItem(
+                title: value ? "On (torch at camera start)" : "Off (default)",
+                action: #selector(selectCameraFlash(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = ScrcpyCameraTorchRequest(identity: device.identity, enabled: value)
+            item.state = value == enabled ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func audioMenu(for device: DeviceSnapshot, hasUSB: Bool, hasWireless: Bool) -> NSMenu {
+        let menu = NSMenu()
+        for mode in ScrcpyMode.allCases {
+            if hasUSB {
+                addAudioItem(
+                    title: "\(mode.title) — USB",
+                    identity: device.identity,
+                    mode: mode,
+                    wireless: false,
+                    to: menu
+                )
+            }
+            if hasWireless {
+                addAudioItem(
+                    title: "\(mode.title) — Wireless",
+                    identity: device.identity,
+                    mode: mode,
+                    wireless: true,
+                    to: menu
+                )
+            }
+        }
+        if menu.items.isEmpty {
+            let item = NSMenuItem(title: "Connect this device first", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func addAudioItem(
+        title: String,
+        identity: String,
+        mode: ScrcpyMode,
+        wireless: Bool,
+        to menu: NSMenu
+    ) {
+        let muted = controller.scrcpyAudioIsMuted(for: identity, mode: mode, wireless: wireless)
+        let item = NSMenuItem(
+            title: "\(title): \(muted ? "Muted" : "On")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let submenu = NSMenu()
+        for value in [false, true] {
+            let choice = NSMenuItem(title: value ? "Muted" : "On", action: #selector(selectAudioMute(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = ScrcpyAudioRequest(
+                identity: identity,
+                mode: mode,
+                wireless: wireless,
+                muted: value
+            )
+            choice.state = value == muted ? .on : .off
+            submenu.addItem(choice)
+        }
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    private func rotationMenu(for device: DeviceSnapshot, hasUSB: Bool, hasWireless: Bool) -> NSMenu {
+        let menu = NSMenu()
+        for mode in ScrcpyMode.allCases {
+            if hasUSB {
+                addRotationItem(
+                    title: "\(mode.title) — USB",
+                    identity: device.identity,
+                    mode: mode,
+                    wireless: false,
+                    to: menu
+                )
+            }
+            if hasWireless {
+                addRotationItem(
+                    title: "\(mode.title) — Wireless",
+                    identity: device.identity,
+                    mode: mode,
+                    wireless: true,
+                    to: menu
+                )
+            }
+        }
+        if menu.items.isEmpty {
+            let item = NSMenuItem(title: "Connect this device first", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func addRotationItem(
+        title: String,
+        identity: String,
+        mode: ScrcpyMode,
+        wireless: Bool,
+        to menu: NSMenu
+    ) {
+        let selectedRotation = controller.scrcpyRotation(for: identity, mode: mode, wireless: wireless)
+        let item = NSMenuItem(
+            title: "\(title): \(rotationTitle(selectedRotation))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let submenu = NSMenu()
+        for rotation in ["0", "90", "180", "270"] {
+            let choice = NSMenuItem(title: rotationTitle(rotation), action: #selector(selectRotation(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = ScrcpyRotationRequest(
+                identity: identity,
+                mode: mode,
+                wireless: wireless,
+                rotation: rotation
+            )
+            choice.state = rotation == selectedRotation ? .on : .off
+            submenu.addItem(choice)
+        }
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    private func rotationTitle(_ rotation: String) -> String {
+        switch rotation {
+        case "90": return "90°"
+        case "180": return "180°"
+        case "270": return "270°"
+        default: return "0° (default)"
+        }
+    }
+
+    private func addScrcpyWindowActions(
+        to menu: NSMenu,
+        device: DeviceSnapshot,
+        hasUSB: Bool,
+        hasWireless: Bool
+    ) {
+        for mode in ScrcpyMode.allCases {
+            let usbItem = scrcpyActionItem(
+                "\(mode.title) — USB",
+                request: ScrcpyLaunchRequest(identity: device.identity, mode: mode, wireless: false)
+            )
+            usbItem.isEnabled = hasUSB
+            menu.addItem(usbItem)
+
+            let wirelessItem = scrcpyActionItem(
+                "\(mode.title) — Wireless",
+                request: ScrcpyLaunchRequest(identity: device.identity, mode: mode, wireless: true)
+            )
+            wirelessItem.isEnabled = hasWireless
+            menu.addItem(wirelessItem)
+        }
     }
 
     private func actionItem(_ title: String, selector: Selector, identity: String) -> NSMenuItem {
@@ -968,9 +1622,81 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         return item
     }
 
+    private func scrcpyActionItem(_ title: String, request: ScrcpyLaunchRequest) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(launchScrcpy(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = request
+        return item
+    }
+
+    private func cameraSourceMenu(for device: DeviceSnapshot) -> NSMenu {
+        let menu = NSMenu()
+        addCameraSourceItem(
+            "Default camera selection",
+            source: ScrcpyCameraSource.automatic,
+            identity: device.identity,
+            to: menu
+        )
+        addCameraSourceItem(
+            "Front-facing camera",
+            source: ScrcpyCameraSource.front,
+            identity: device.identity,
+            to: menu
+        )
+        addCameraSourceItem(
+            "Back-facing camera",
+            source: ScrcpyCameraSource.back,
+            identity: device.identity,
+            to: menu
+        )
+        addCameraSourceItem(
+            "External camera",
+            source: ScrcpyCameraSource.external,
+            identity: device.identity,
+            to: menu
+        )
+        menu.addItem(.separator())
+
+        let cameraIDItem = NSMenuItem(title: "Choose camera ID…", action: #selector(chooseCameraID(_:)), keyEquivalent: "")
+        cameraIDItem.target = self
+        cameraIDItem.representedObject = device.identity
+        menu.addItem(cameraIDItem)
+        let selectedSource = controller.scrcpyCameraSource(for: device.identity)
+        for item in menu.items {
+            guard let request = item.representedObject as? ScrcpyCameraSourceRequest else { continue }
+            item.state = request.source == selectedSource ? .on : .off
+        }
+        return menu
+    }
+
+    private func addCameraSourceItem(_ title: String, source: String, identity: String, to menu: NSMenu) {
+        let item = NSMenuItem(title: title, action: #selector(selectCameraSource(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = ScrcpyCameraSourceRequest(identity: identity, source: source)
+        menu.addItem(item)
+    }
+
+    private func cameraSourceTitle(_ source: String) -> String {
+        switch source {
+        case ScrcpyCameraSource.front: return "Front-facing"
+        case ScrcpyCameraSource.back: return "Back-facing"
+        case ScrcpyCameraSource.external: return "External"
+        case let value where value.hasPrefix("id:"):
+            return "Camera ID \(value.dropFirst(3))"
+        default: return "Default"
+        }
+    }
+
     private func connectionSummary(_ device: DeviceSnapshot) -> String {
         let connected = device.transports.filter(\.connected).map { $0.kind.title }
         return connected.isEmpty ? "Not connected" : connected.joined(separator: ", ")
+    }
+
+    private func deviceMenuTitle(_ device: DeviceSnapshot) -> String {
+        let name = device.displayName
+        let identifier = device.serial
+        let deviceLabel = identifier.isEmpty || identifier == name ? name : "\(name) • \(identifier)"
+        return "\(deviceLabel) — \(connectionSummary(device))"
     }
 
     private func identityLabel(_ device: DeviceSnapshot) -> String {
@@ -1010,12 +1736,122 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.disconnectAll()
     }
 
-    @objc private func launchScrcpyUSB() {
-        controller.launchScrcpy(wireless: false)
+    @objc private func launchScrcpy(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? ScrcpyLaunchRequest else { return }
+        if request.mode == .app && controller.scrcpyAppPackage.isEmpty {
+            guard promptForScrcpyAppPackage() else { return }
+        }
+        controller.launchScrcpy(mode: request.mode, wireless: request.wireless, identity: request.identity)
     }
 
-    @objc private func launchScrcpyWireless() {
-        controller.launchScrcpy(wireless: true)
+    @objc private func stopScrcpy(_ sender: NSMenuItem) {
+        guard let identity = sender.representedObject as? String else { return }
+        controller.stopScrcpy(identity: identity)
+    }
+
+    @objc private func stopAllScrcpy() {
+        controller.stopAllScrcpy()
+    }
+
+    @objc private func setScrcpyAppPackage() {
+        _ = promptForScrcpyAppPackage()
+    }
+
+    @objc private func clearScrcpyAppPackage() {
+        controller.clearScrcpyAppPackage()
+        updateToolMenu()
+    }
+
+    @objc private func selectCameraSource(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? ScrcpyCameraSourceRequest else { return }
+        controller.setScrcpyCameraSource(request.source, for: request.identity)
+    }
+
+    @objc private func selectCameraFlash(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? ScrcpyCameraTorchRequest else { return }
+        controller.setScrcpyCameraTorchEnabled(request.enabled, for: request.identity)
+    }
+
+    @objc private func selectAudioMute(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? ScrcpyAudioRequest else { return }
+        controller.setScrcpyAudioMuted(
+            request.muted,
+            identity: request.identity,
+            mode: request.mode,
+            wireless: request.wireless
+        )
+    }
+
+    @objc private func selectRotation(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? ScrcpyRotationRequest else { return }
+        controller.setScrcpyRotation(
+            request.rotation,
+            identity: request.identity,
+            mode: request.mode,
+            wireless: request.wireless
+        )
+    }
+
+    @objc private func chooseCameraID(_ sender: NSMenuItem) {
+        guard let identity = sender.representedObject as? String else { return }
+        let alert = NSAlert()
+        alert.messageText = "Camera ID"
+        alert.informativeText = "Enter one of the camera IDs shown by ‘List cameras on this device…’, for example 0 or 1."
+
+        let currentSource = controller.scrcpyCameraSource(for: identity)
+        let current = currentSource.hasPrefix("id:")
+            ? String(currentSource.dropFirst(3))
+            : ""
+        let field = NSTextField(string: current)
+        field.frame = NSRect(x: 0, y: 0, width: 360, height: 26)
+        field.placeholderString = "0"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Use camera ID")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let cameraID = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cameraID.isEmpty, !cameraID.contains(where: { $0.isWhitespace }) else { return }
+        controller.setScrcpyCameraSource("id:\(cameraID)", for: identity)
+    }
+
+    @objc private func listCameras(_ sender: NSMenuItem) {
+        guard let identity = sender.representedObject as? String else { return }
+        controller.listScrcpyCameras(identity: identity) { [weak self] output in
+            guard self != nil else { return }
+            let alert = NSAlert()
+            alert.messageText = "Available cameras"
+            alert.informativeText = "Choose a source from this device's Camera → Camera source submenu, or use one of these IDs with Choose camera ID…"
+
+            let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 240))
+            textView.string = output
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            alert.accessoryView = textView
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
+    }
+
+    private func promptForScrcpyAppPackage() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Isolated app package"
+        alert.informativeText = "Enter the Android package name to start in its own scrcpy display, for example com.example.app. Leave it empty to clear the saved package."
+
+        let field = NSTextField(string: controller.scrcpyAppPackage)
+        field.frame = NSRect(x: 0, y: 0, width: 420, height: 26)
+        field.placeholderString = "com.example.app"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        let package = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !package.contains(where: { $0.isWhitespace }) else { return false }
+        controller.setScrcpyAppPackage(package)
+        updateToolMenu()
+        return true
     }
 
     @objc private func chooseADB() {

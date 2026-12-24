@@ -13,8 +13,14 @@ Small macOS menu-bar helper that turns a USB ADB connection into a Wi‑Fi ADB c
 - The primary menu action is **Connect wirelessly from USB**. **Disconnect wireless** removes network ADB connections while leaving USB available.
 - Each device submenu shows its identity and all connected transports, with actions to disconnect or clear its saved endpoint.
 - **Launch at Login** uses macOS's native login-item service.
-- If the supplied `scrcpy` folder is present, it is bundled into the app. The **Scrcpy** menu provides **Mirror phone over USB** and **Mirror phone over wireless** when both scrcpy and ADB are available.
+- If the supplied `scrcpy` folder is present, it is bundled into the app. Open **Devices → [your device] → Scrcpy → Open device window** to launch **Full phone screen**, **Camera**, or **Isolated app** over USB or Wireless. The same scrcpy window can be captured by OBS on macOS using Window Capture.
+- Scrcpy keeps one process per device/mode/transport feed: Screen and Camera can run simultaneously on the same phone, while launching the same feed again replaces only that feed. **Stop scrcpy for this device** stops all feeds for that phone, and multiple devices can run independent windows.
+- Camera flash/torch is off by default. Use **Devices → [your device] → Scrcpy → Camera flash** to turn it on; active camera feeds restart with the selected setting.
+- **Feed audio** can be set to On or Muted separately for every device/feed/transport. Muting uses scrcpy's `--no-audio` option. Scrcpy does not expose a per-process output-volume control, so volume remains controlled by macOS; adding a true per-feed volume mixer would require a separate audio-routing layer.
+- **Feed rotation** is saved separately for each device, feed type, and USB/Wireless transport. Choose **Devices → [your device] → Scrcpy → Feed rotation** and select 0°, 90°, 180°, or 270°; an already-running matching feed restarts automatically with the new orientation.
 - **Settings → Choose ADB binary…** overrides the detected system ADB. **Scrcpy → Choose scrcpy folder…** selects another scrcpy folder. Both choices and **Scrcpy command parameters** are saved for future launches.
+- **Scrcpy → Set isolated app package…** saves the package used by the Isolated app preset; **Clear isolated app package** resets it. The preset uses scrcpy's `--new-display --start-app` flow. Camera source selection is saved per device: from a device's **Scrcpy → Camera source** submenu, choose the default, front-facing, back-facing, external, or a specific camera ID. **List cameras on this device…** shows the IDs available on that phone. Camera mode uses `--video-source=camera` and requires Android 12 or newer.
+- A true windowless OBS feed uses scrcpy's V4L2 sink, which is Linux-only. On macOS, use the scrcpy window with OBS Window Capture; the menu labels this explicitly rather than offering a non-working no-window feed.
 
 The app uses the Android SDK's `adb` from one of these locations:
 
